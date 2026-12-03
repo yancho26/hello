@@ -159,12 +159,22 @@ export class Page {
     return this.restore();
   }
 
+  /** Много отделни отсечки с еднакъв цвят и дебелина: [[x1, y1, x2, y2], …] (мрежа на графика). */
+  lines(segs, { color = '#000000', width = 0.75, opacity = 1 } = {}) {
+    if (!segs.length) return this;
+    this.save().opacity(opacity);
+    this.ops.push(colorOps(color, 'RG'), `${num(width)} w`, '0 J');
+    this.ops.push(segs.map(([x1, y1, x2, y2]) => `${num(x1)} ${num(this.y(y1))} m ${num(x2)} ${num(this.y(y2))} l`).join(' ') + ' S');
+    return this.restore();
+  }
+
   /** Многоъгълник или начупена линия. */
-  poly(points, { fill = null, stroke = null, width = 1, close = true, opacity = 1, join = 1 } = {}) {
+  poly(points, { fill = null, stroke = null, width = 1, close = true, opacity = 1, join = 1, dash = null } = {}) {
     if (points.length < 2) return this;
     this.save().opacity(opacity);
     if (fill) this.ops.push(colorOps(fill, 'rg'));
     if (stroke) this.ops.push(colorOps(stroke, 'RG'), `${num(width)} w`, `${join} j 1 J`);
+    if (dash) this.ops.push(`[${dash.map(num).join(' ')}] 0 d`);
     this.ops.push(points.map(([x, y], i) => `${num(x)} ${num(this.y(y))} ${i ? 'l' : 'm'}`).join(' ') + (close ? ' h' : ''));
     this.ops.push(fill && stroke ? 'B' : fill ? 'f' : 'S');
     return this.restore();
@@ -217,17 +227,24 @@ export class Page {
     return this.restore();
   }
 
-  /** Текст на един ред; y е базовата линия. align: left | center | right (спрямо x). */
-  text(str, x, y, { font = 'regular', size = 10, color = '#000000', align = 'left', opacity = 1, spacing = 0 } = {}) {
+  /**
+   * Текст на един ред; y е базовата линия. align: left | center | right (спрямо x).
+   * rotate — завъртане в градуси по часовника, както в SVG (−90: текстът се чете отдолу нагоре).
+   */
+  text(str, x, y, { font = 'regular', size = 10, color = '#000000', align = 'left', opacity = 1, spacing = 0, rotate = 0 } = {}) {
     const f = this.doc.font(font);
     const s = String(str ?? '');
     if (!s) return 0;
     const width = f.width(s, size) + spacing * Math.max(0, [...s].length - 1);
-    const x0 = align === 'center' ? x - width / 2 : align === 'right' ? x - width : x;
+    const shift = align === 'center' ? -width / 2 : align === 'right' ? -width : 0;
     const runs = f.runs(s);
     if (!runs.length) return width;
+    const a = (-rotate * Math.PI) / 180;
+    const cos = Math.abs(Math.cos(a)) < 1e-9 ? 0 : Math.cos(a);
+    const sin = Math.abs(Math.sin(a)) < 1e-9 ? 0 : Math.sin(a);
+    const tx = x + shift * cos, ty = this.y(y) + shift * sin;
     this.save().opacity(opacity);
-    this.ops.push('BT', colorOps(color, 'rg'), spacing ? `${num(spacing)} Tc` : '', `1 0 0 1 ${num(x0)} ${num(this.y(y))} Tm`);
+    this.ops.push('BT', colorOps(color, 'rg'), spacing ? `${num(spacing)} Tc` : '', `${num(cos)} ${num(sin)} ${num(-sin)} ${num(cos)} ${num(tx)} ${num(ty)} Tm`);
     for (const [rf, part] of runs) this.ops.push(`/${rf.id} ${num(size)} Tf`, `<${rf.encode(part)}> Tj`);
     this.ops.push('ET');
     this.restore();

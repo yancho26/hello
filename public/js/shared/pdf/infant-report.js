@@ -6,6 +6,8 @@ import { PDFDocument } from './pdf.js';
 import { C, Flow, bullets, checkbox, chip, drawLines, textBlock, wrap } from './kit.js';
 import { formatAge, formatDate, today } from '../dates.js';
 import { FEEDING_TYPES, PLAN_MONTHS, SOLIDS_START, feedingFlags, monthDate } from '../infant-feeding.js';
+import { buildChartScene, chartPoints } from '../who-charts.js';
+import { drawScene } from './growth-report.js';
 
 const dec = (v, d = 1) => (v === null || v === undefined ? '—' : Number(v).toFixed(d).replace('.', ','));
 const range = (a, b) => (a === b ? `${a}` : `${a}–${b}`);
@@ -188,17 +190,25 @@ function nowSection(ctx) {
 
 function growthSection(ctx) {
   const { flow, plan, person } = ctx;
-  heading(ctx, 'Очакван растеж до 1 година', 'Лентата е нормата между 3-ия и 97-ия перцентил на СЗО, тънката линия — медианата, пунктирът — пътят по кривата на детето. Точките са измерванията.', { icon: '▲', newPage: true });
+  heading(ctx, 'Очакван растеж до 1 година', 'Графиките са по образеца на СЗО: цветните линии са перцентилите 3, 15, 50, 85 и 97, пунктирът — пътят по кривата на детето, точките — измерванията.', { icon: '▲', newPage: true });
   const shift = plan.age.corrected ? (40 - plan.input.gestWeeks) * 7 : 0;
-  const pts = (key) => (person.measurements || []).filter(m => m[key] > 0).map(m => [((new Date(m.date) - new Date(person.birthDate)) / 86400000 - shift) / 30.4375, Number(m[key])])
-    .filter(([a]) => a >= 0 && a <= 12.3);
+  const rows = (person.measurements || []).map(m => {
+    const days = (new Date(m.date) - new Date(person.birthDate)) / 86400000;
+    return { ...m, ageMonths: (days - shift) / 30.4375, chronologicalMonths: days / 30.4375, ageCorrected: shift > 0 };
+  }).filter(r => r.ageMonths >= 0 && r.ageMonths <= 12);
   const series = [...plan.months.map(m => m.growth.start), plan.growth.at12];
   const half = (flow.width - 12) / 2;
+  const sex = person.sex === 'f' ? 'f' : 'm';
+  const measure = (text, size, weight = 'regular') => ctx.doc.width(text, weight, size);
+  const who = (page, x, y, kind, key) => drawScene(page, buildChartScene({
+    kind, range: '0-1y', sex, display: 'p', mode: 'screen', width: half, height: 250, fontScale: 0.72, measure,
+    points: chartPoints(kind, '0-1y', sex, rows), track: series.map((s, i) => [i, s[key]]),
+  }), x, y);
   flow.add({
-    h: 190,
+    h: 250,
     draw: (page, x, y) => {
-      chart(ctx, page, x, y, half, 190, 'Тегло, кг', series.map(s => [s.weightP3, s.weightMedian, s.weightP97, s.weight]), pts('weight'), C.teal, 1);
-      chart(ctx, page, x + half + 12, y, half, 190, 'Дължина, см', series.map(s => [s.lengthP3, s.lengthMedian, s.lengthP97, s.length]), pts('height'), C.coral, 5);
+      who(page, x, y, 'wfa', 'weight');
+      who(page, x + half + 12, y, 'lhfa', 'length');
     },
   }, { gap: 12 });
   // Таблица по месеци.
@@ -225,33 +235,6 @@ function growthSection(ctx) {
     },
   }, { gap: 6 });
   ctx.flow.text('Растежни стандарти на СЗО. От втората седмица кърмените бебета наддават около 500 г до 1 кг и повече на месец — всички тези стойности са нормални (СЗО 2009). Рожденото тегло се възстановява до 2 седмици (СЗО 2009), почти винаги до 3 седмици; загуба над 10% изисква оценка (NICE NG75).', { size: 7.4, color: C.ink2, after: 6 });
-}
-
-/** Графика: лента P3–P97, медиана, пунктир по кривата и измерванията. values[i] = [p3, median, p97, track] за месец i. */
-function chart(ctx, page, x, y, w, h, title, values, points, color, step) {
-  page.rect(x, y, w, h, { fill: C.white, stroke: C.line, lineWidth: 0.6, radius: 10 });
-  page.text(title, x + 12, y + 17, { font: 'bold', size: 9, color: C.ink });
-  const px = x + 32;
-  const pw = w - 44;
-  const py = y + 28;
-  const ph = h - 50;
-  const all = values.flat().concat(points.map(p => p[1])).filter(Number.isFinite);
-  const lo = Math.floor(Math.min(...all) / step) * step;
-  const hi = Math.ceil(Math.max(...all) / step) * step;
-  const X = (m) => px + (m / 12) * pw;
-  const Y = (v) => py + ph - ((v - lo) / (hi - lo)) * ph;
-  const tickStep = (hi - lo) / step > 8 ? step * 2 : step;
-  for (let v = lo; v <= hi + 1e-6; v += tickStep) {
-    page.line(px, Y(v), px + pw, Y(v), { color: C.line, width: 0.4 });
-    page.text(String(v), px - 4, Y(v) + 2.4, { size: 6.4, color: C.ink3, align: 'right' });
-  }
-  for (let m = 0; m <= 12; m += 2) page.text(String(m), X(m), py + ph + 10, { size: 6.4, color: C.ink3, align: 'center' });
-  page.text('месеци', px + pw, py + ph + 18, { size: 6.2, color: C.ink3, align: 'right' });
-  const band = [...values.map((v, i) => [X(i), Y(v[2])]), ...values.map((v, i) => [X(i), Y(v[0])]).reverse()];
-  page.poly(band, { fill: color, opacity: 0.12 });
-  page.poly(values.map((v, i) => [X(i), Y(v[1])]), { stroke: color, width: 0.8, close: false, opacity: 0.6 });
-  for (let i = 0; i < values.length - 1; i++) page.line(X(i), Y(values[i][3]), X(i + 1), Y(values[i + 1][3]), { color, width: 1.6, dash: [3, 2] });
-  for (const [a, v] of points) page.circle(X(a), Y(v), 2.8, { fill: C.brand });
 }
 
 /* ---------------------------------- по месеци ---------------------------------- */

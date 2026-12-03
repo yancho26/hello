@@ -3,8 +3,9 @@
 
 import { api } from '../api.js';
 import { card, h, mount, select, toast } from '../ui/components.js';
-import { growthChart } from '../ui/charts.js';
-import { formatAge, formatDate } from '../shared/dates.js';
+import { whoChart } from '../ui/who-chart.js';
+import { ageInMonthsExact, formatAge, formatDate } from '../shared/dates.js';
+import { chartPoints } from '../shared/who-charts.js';
 import { FEEDING_TYPES, PLAN_MONTHS, SOLIDS_START, feedingFlags, infantFeedingPlan, monthDate } from '../shared/infant-feeding.js';
 import { busy, downloadInfantPdf } from './pdf-export.js';
 import { percentileText } from '../shared/child-nutrition.js';
@@ -98,21 +99,22 @@ function planView(p, plan) {
     dayList(fw ? fw.schedule : cur.day),
     h('div.nut-list', { style: { marginTop: '8px' } }, h('h3', null, 'Достатъчно ли яде'), h('ul', null, plan.adequacy.map(t => h('li.small', null, t)))));
 
-  // Растеж: графика с очаквания път и таблица по месеци.
-  const pts = (key) => (p.measurements || []).filter(m => m[key] > 0).map(m => ({
-    ageMonths: monthsAt(p, m.date, plan), value: Number(m[key]), severity: 0,
-  })).filter(x => x.ageMonths >= 0 && x.ageMonths <= 12.5);
+  // Растеж: графики по образеца на СЗО с очаквания път (пунктир) и таблица по месеци.
+  const sex = p.sex === 'f' ? 'f' : 'm';
+  const rows = (p.measurements || []).map(m => ({
+    ...m, ageMonths: monthsAt(p, m.date, plan), chronologicalMonths: ageInMonthsExact(p.birthDate, m.date), ageCorrected: !!plan.age.corrected,
+  })).filter(r => r.ageMonths >= 0 && r.ageMonths <= 12);
   const track = (key) => plan.months.map(m => [m.month, m.growth.start[key]]).concat([[12, plan.growth.at12[key]]]);
-  const wChart = growthChart('weight', p, pts('weight'), { fromMonths: 0, toMonths: 12, track: track('weight') });
-  const lChart = growthChart('height', p, pts('height'), { fromMonths: 0, toMonths: 12, track: track('length') });
+  const chart = (kind, key) => whoChart({
+    kind, range: '0-1y', sex, display: 'p', points: chartPoints(kind, '0-1y', sex, rows), track: track(key),
+    empty: 'Няма измервания до 1 година: пунктирът показва очаквания път.',
+  });
   const growth = card('Очакван растеж до 1 година', { icon: '📈' },
     h('p.small.muted', { style: { marginTop: 0 } },
-      g.trackFrom === 'measurement' ? `Пунктирът е пътят по кривата на детето — по последното измерване (${formatDate(g.lastWeight.date)}). Лентата е между 3-ия и 97-ия перцентил на СЗО.`
+      g.trackFrom === 'measurement' ? `Пунктирът е пътят по кривата на детето — по последното измерване (${formatDate(g.lastWeight.date)}). Цветните криви са перцентилите на СЗО.`
         : g.trackFrom === 'birth' ? 'Пунктирът е пътят по кривата от теглото при раждане. Добавете измерване за по-точен път.'
           : 'Няма тегло — пунктирът е медианата на СЗО.'),
-    h('div.chart-grid', null,
-      wChart ? h('div.chart-card', null, h('h3', null, 'Тегло'), wChart) : null,
-      lChart ? h('div.chart-card', null, h('h3', null, 'Дължина'), lChart) : null),
+    h('div.chart-grid', null, chart('wfa', 'weight'), chart('lhfa', 'length')),
     h('div.table-wrap', null, h('table.infant-growth', null,
       h('thead', null, h('tr', null, ['Навършени', 'Около', 'Тегло по кривата', 'Норма (3–97 п.)', 'Наддаване за изминалия месец', 'Дължина', 'Норма'].map(t => h('th', null, t)))),
       h('tbody', null, [...plan.months.map(m => m.growth.start), plan.growth.at12].map((x, i) => h('tr' + (i === plan.age.currentMonth ? '.current' : ''), null,

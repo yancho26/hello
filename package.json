@@ -1,6 +1,6 @@
 {
   "name": "docup",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "DocUp — платформа за общопрактикуващи лекари и специалисти (СИМП)",
   "type": "module",
   "private": true,

@@ -5,6 +5,7 @@ import { toast } from '../ui/components.js';
 import { formatDate, today } from '../shared/dates.js';
 import { nutritionReport } from '../shared/pdf/nutrition-report.js';
 import { infantReport } from '../shared/pdf/infant-report.js';
+import { growthReport } from '../shared/pdf/growth-report.js';
 import { translatePlan } from '../shared/i18n/plan-en.js';
 
 const FONTS = { regular: 'NotoSans-Regular.ttf', semibold: 'NotoSans-SemiBold.ttf', bold: 'NotoSans-Bold.ttf', symbols: 'DejaVuSans-Symbols.ttf' };
@@ -59,10 +60,10 @@ export async function downloadNutritionPdf(person, source, { only = null, lang =
 export function busy(fn) {
   return async (e) => {
     const b = e.currentTarget;
-    const label = b.textContent;
+    const kids = [...b.childNodes];
     b.disabled = true;
     b.textContent = '⏳ Изготвя се…';
-    try { await fn(); } finally { b.disabled = false; b.textContent = label; }
+    try { await fn(); } finally { b.disabled = false; b.replaceChildren(...kids); }
   };
 }
 
@@ -81,6 +82,27 @@ export async function downloadInfantPdf(p, plan) {
       version: state.server?.version || '', date: today(),
     });
     save(bytes, `${safeName(`Хранене до 1 година - ${p.name || ''} - ${formatDate(today()).replace(/ г\.$/, '')}`)}.pdf`);
+  } catch (err) {
+    toast('PDF не можа да се изготви: ' + err.message, 'error');
+  }
+}
+
+/** PDF с растежните графики по образеца на СЗО (версия 5.1): по една на страница A4 хоризонтално. */
+export async function downloadGrowthPdf(p, rows, charts, { blank = false } = {}) {
+  if (typeof CompressionStream === 'undefined') {
+    toast('Браузърът е твърде стар за PDF. Обновете Chrome, Edge или Firefox.', 'error');
+    return;
+  }
+  try {
+    const bytes = await growthReport({
+      patient: { name: p.name, sex: p.sex, birthDate: p.birthDate, birth: p.birth || {} },
+      rows, charts, blank, fonts: await loadFonts(),
+      practice: { name: state.practice?.name || '' },
+      doctor: state.doctor ? { name: state.doctor.name } : null,
+      version: state.server?.version || '', date: today(),
+    });
+    const what = blank ? 'Бланка растежна графика' : charts.length > 1 ? 'Растежни графики' : 'Растежна графика';
+    save(bytes, `${safeName(`${what} - ${p.name || ''} - ${formatDate(today()).replace(/ г\.$/, '')}`)}.pdf`);
   } catch (err) {
     toast('PDF не можа да се изготви: ' + err.message, 'error');
   }

@@ -5,12 +5,15 @@ import { api } from '../api.js';
 import { state } from '../app.js';
 import {
   badge, card, confirmDialog, coverageRing, decimalFields, dossierNav, empty, field, h, icon, initials, input, modal, mount,
-  numberInput, select, statusBadge, table, toast,
+  numberInput, segmented, select, statusBadge, table, toast,
 } from '../ui/components.js';
 import { rememberPatient } from '../ui/palette.js';
-import { growthChart } from '../ui/charts.js';
+import { whoChart } from '../ui/who-chart.js';
 import { ageInMonthsExact, formatAge, formatDate, formatDateShort, relativeDays, today } from '../shared/dates.js';
-import { CORRECT_UNTIL_MONTHS, INDICATORS, isPreterm, zText } from '../shared/growth.js';
+import { CORRECT_UNTIL_MONTHS, growthAge, isPreterm, percentileText, zText } from '../shared/growth.js';
+import { CHART_KINDS, KIND_ORDER, RANGES, autoRange, chartPoints, kindCovers } from '../shared/who-charts.js';
+import { chartsWithData } from '../shared/pdf/growth-report.js';
+import { busy, downloadGrowthPdf } from './pdf-export.js';
 import { ACTIONABLE } from '../shared/schedule.js';
 import { OPT_IN_GROUPS } from '../shared/calendar.js';
 import { openPatientForm } from './patients.js';
@@ -422,29 +425,115 @@ function checkupsTab(ctx) {
 
 /* ---------------------------------- растеж ----------------------------------- */
 
+/* Изборът на графика се помни, докато досието е отворено; видът на кривите — и след това. */
+const GROWTH_DISPLAY_KEY = 'docup.growth.display';
+let growthView = { patientId: null, kind: null, range: null };
+
+function growthDisplay() {
+  try { return localStorage.getItem(GROWTH_DISPLAY_KEY) === 'z' ? 'z' : 'p'; } catch { return 'p'; }
+}
+function setGrowthDisplay(d) {
+  try { localStorage.setItem(GROWTH_DISPLAY_KEY, d); } catch { /* браузърът не пази: важи до затваряне */ }
+}
+
 export function growthTab(ctx) {
   const { p, data, reload } = ctx;
   const growth = data.growth || [];
   const concerns = data.concerns || [];
-  const preterm = p.birth && isPreterm(Number(p.birth.gestWeeks));
+  const gest = p.birth ? Number(p.birth.gestWeeks) : null;
+  const preterm = p.birth && isPreterm(gest);
   const target = data.targetHeight;
+  const sex = p.sex === 'f' ? 'f' : 'm';
+  const ageNow = growthAge(ageInMonthsExact(p.birthDate, today()), gest).months;
 
-  const charts = Object.values(INDICATORS).map(ind => {
-    const points = growth
-      .map(m => {
-        const value = ind.key === 'bmi' ? m.bmi : m[ind.key];
-        const a = m.assessments[ind.key];
-        return value ? { ageMonths: m.ageMonths, value, severity: a ? a.severity : 0, label: a ? a.label : '' } : null;
-      })
-      .filter(Boolean);
-    if (!points.length) return null;
-    const chart = growthChart(ind.key, p, points);
-    if (!chart) return null;
-    const latest = points[points.length - 1];
-    return h('div.chart-card', null,
-      h('h3', null, ind.label),
-      h('div.sub', null, `последно: ${fmtNum(latest.value)} ${ind.unit}`),
-      chart);
+  if (growthView.patientId !== p.id || !CHART_KINDS[growthView.kind]) {
+    const kind = ageNow <= CHART_KINDS.wfa.maxMonths ? 'wfa' : 'lhfa';
+    growthView = { patientId: p.id, kind, range: autoRange(kind, growth, ageNow) };
+  }
+  const view = growthView;
+  let display = growthDisplay();
+
+  /* --- графиката по образеца на СЗО --- */
+  const chartBox = h('div.who-chart-box');
+  const rangeSel = h('select.growth-range', {
+    'aria-label': 'Възрастов обхват',
+    onchange: (e) => { view.range = e.target.value; draw(); },
+  });
+  const fillRanges = () => rangeSel.replaceChildren(...CHART_KINDS[view.kind].ranges.map(r =>
+    h('option', { value: r, selected: r === view.range }, RANGES[r].label)));
+  const sourceNote = h('p.tiny.muted.who-source');
+  const draw = () => {
+    const points = chartPoints(view.kind, view.range, sex, growth);
+    const beyond = !kindCovers(view.kind, ageNow);
+    const emptyText = beyond
+      ? 'СЗО няма тази графика за сегашната възраст на детето; показва се последната налична като бланка.'
+      : growth.length ? 'Няма измервания в този обхват: графиката е празна бланка. Изберете друг обхват.' : 'Още няма измервания: графиката е празна бланка.';
+    chartBox.replaceChildren(whoChart({ kind: view.kind, range: view.range, sex, display, points, empty: emptyText }));
+    const r = RANGES[view.range];
+    const step = (view.kind === 'lhfa' || view.kind === 'bfa') && r.from < 24 && r.to > 24;
+    sourceNote.textContent = ['Кривите са начертани от официалните таблици на СЗО.',
+      preterm ? 'Точките до 24 месеца са по коригирана възраст.' : '',
+      step ? 'До 2 години се мери дължина легнало, след това ръст изправено: затова на 2 години кривите имат малко стъпало.' : '',
+    ].filter(Boolean).join(' ');
+  };
+  const kindSeg = segmented(KIND_ORDER.map(k => ({ id: k, label: CHART_KINDS[k].short })), view.kind, (k) => {
+    view.kind = k;
+    view.range = autoRange(k, growth, ageNow);
+    fillRanges();
+    draw();
+  }, { 'aria-label': 'Вид графика' });
+  const dispSeg = segmented([{ id: 'p', label: 'Перцентили' }, { id: 'z', label: 'z-скорове' }], display, (d) => {
+    display = d;
+    setGrowthDisplay(d);
+    draw();
+  }, { 'aria-label': 'Вид на кривите' });
+  fillRanges();
+  draw();
+
+  const pdfActions = [
+    h('button.btn.sm', {
+      type: 'button', title: 'Тази графика с измерванията на детето, A4',
+      onclick: busy(() => downloadGrowthPdf(p, growth, [{ kind: view.kind, range: view.range, display }])),
+    }, icon('download', { size: 15 }), 'PDF'),
+    growth.length ? h('button.btn.sm', {
+      type: 'button', title: 'Всички графики, в които има измервания, и таблица с измерванията',
+      onclick: busy(() => {
+        const charts = chartsWithData(growth, sex, ageNow, display);
+        return downloadGrowthPdf(p, growth, charts.length ? charts : [{ kind: view.kind, range: view.range, display }]);
+      }),
+    }, icon('file', { size: 15 }), 'Всички графики') : null,
+    h('button.btn.sm.ghost', {
+      type: 'button', title: 'Празна графика за попълване на ръка',
+      onclick: busy(() => downloadGrowthPdf(p, growth, [{ kind: view.kind, range: view.range, display }], { blank: true })),
+    }, icon('printer', { size: 15 }), 'Бланка'),
+  ];
+
+  const chartCard = card('Растежни криви по СЗО', { actions: pdfActions },
+    h('div.growth-controls', null, kindSeg, h('div.row.tight.wrap', null, rangeSel, dispSeg)),
+    chartBox,
+    sourceNote);
+
+  /* --- последните стойности --- */
+  const latest = (key) => {
+    for (let i = growth.length - 1; i >= 0; i--) {
+      const r = growth[i];
+      const v = key === 'bmi' ? r.bmi : r[key];
+      if (v > 0) return { r, v: Number(v), a: r.assessments ? r.assessments[key] : null };
+    }
+    return null;
+  };
+  const tiles = [
+    ['weight', 'Тегло', 'кг'], ['height', 'Дължина/ръст', 'см'], ['head', 'Обиколка на главата', 'см'], ['bmi', 'ИТМ', 'кг/м²'],
+  ].map(([key, label, unit]) => {
+    const l = latest(key);
+    if (!l) return null;
+    return h('div.g-tile', { title: l.a ? l.a.label : '' },
+      h('div.k', null, label),
+      h('div.v', null, fmtNum(key === 'bmi' ? Math.round(l.v * 10) / 10 : l.v), h('small', null, ' ' + unit)),
+      h('div.s', null,
+        l.a ? h('span.z-pill.s' + l.a.severity, null, `${percentileText(l.a.percentile)} перц. · z ${zText(l.a.z)}`) : h('span.dim', null, 'без оценка'),
+        h('span.dim', null, ' ' + formatDateShort(l.r.date))),
+      l.a && l.a.label ? h('div.tiny.muted', null, l.a.label) : null);
   }).filter(Boolean);
 
   const rows = [...growth].reverse().map(m => h('tr', null,
@@ -479,7 +568,9 @@ export function growthTab(ctx) {
     h('div.row.no-print', null,
       h('button.btn.primary', { onclick: () => addMeasurementDialog(ctx) }, '＋ Ново измерване'),
       h('div.grow'),
-      h('span.small.muted', null, 'Кривите следват стандартите на СЗО (перцентили 3–97).')),
+      h('span.small.muted', null, 'Графиките са по образеца на СЗО и се чертаят от официалните ѝ таблици.')),
+
+    tiles.length ? h('div.growth-tiles', null, tiles) : null,
 
     concerns.length ? h('div.stack', null, concerns.map(c =>
       h('div.alert-strip' + (c.severity >= 2 ? '' : '.warn'), null,
@@ -503,14 +594,12 @@ export function growthTab(ctx) {
         h('span.small', { style: { fontWeight: '400' } },
           `(очакван диапазон ${target.low.toFixed(0)}–${target.high.toFixed(0)} см)`))) : null,
 
-    charts.length
-      ? h('div.charts', null, charts)
-      : card(null, {}, empty('Добавете измерване, за да се начертаят кривите.', '📈')),
+    chartCard,
 
     growth.length
       ? card('Записани измервания', { tight: true },
         table(['Дата', 'Тегло', 'Ръст', 'Глава', 'ИТМ', 'Налягане', 'Бележка', ''], rows))
-      : null,
+      : card(null, {}, empty('Добавете измерване, за да се нанесе върху кривите.', '📈')),
 
     growth.length ? h('p.tiny.muted', null,
       'Стойностите за тегло и обиколка на главата се оценяват до 5-годишна възраст, '

@@ -6,7 +6,7 @@
  * За индикаторите, базирани на тегло, СЗО прилага корекция извън ±3 SD,
  * защото разпределението там е силно скосено — реализирана е в zScore(). */
 
-import { WHO_LMS } from './who-data.js';
+import { WHO_TABLES } from './who-data.js';
 import { ageInMonthsExact, DAYS_PER_MONTH } from './dates.js';
 import { assessBloodPressure } from './bp.js';
 import { table } from './table.js';
@@ -51,67 +51,97 @@ export function growthAge(chronologicalMonths, gestWeeks) {
   return { months: Math.max(0, months), corrected: true, beforeTerm: months < 0 };
 }
 
+/* Границите на таблиците в месеци. Стандартите 0–5 г. на СЗО са по дни до 1856-ия ден;
+ * на 731-ия ден дължината (легнало) се сменя с ръст (изправено) — и за ИТМ. */
+export const END_0_5 = 1856 / DAYS_PER_MONTH;
+export const LENGTH_TO_HEIGHT = 730.5 / DAYS_PER_MONTH;
+
 /** Дефиниция на показателите, които приложението следи. */
 export const INDICATORS = table({
   weight: {
     key: 'weight', label: 'Тегло за възраст', short: 'Тегло', unit: 'кг', decimals: 3,
-    sets: [{ table: 'wfa', from: 0, to: 60 }],
+    sets: [{ table: 'wfa', from: 0, to: END_0_5 }],
     weightBased: true, maxAgeMonths: 60,
     hint: 'Стандартът на СЗО за тегло е до 5-годишна възраст. След това се следи ИТМ.',
   },
   height: {
     key: 'height', label: 'Дължина / ръст за възраст', short: 'Ръст', unit: 'см', decimals: 1,
-    sets: [{ table: 'lhfa', from: 0, to: 60 }, { table: 'hfa5', from: 61, to: 228 }],
+    sets: [{ table: 'lfa', from: 0, to: LENGTH_TO_HEIGHT }, { table: 'hfa', from: LENGTH_TO_HEIGHT, to: END_0_5 }, { table: 'hfa5', from: END_0_5, to: 228 }],
     weightBased: false, maxAgeMonths: 228,
   },
   bmi: {
     key: 'bmi', label: 'Индекс на телесна маса за възраст', short: 'ИТМ', unit: 'кг/м²', decimals: 2,
-    sets: [{ table: 'bfa', from: 0, to: 60 }, { table: 'bfa5', from: 61, to: 228 }],
+    sets: [{ table: 'bfal', from: 0, to: LENGTH_TO_HEIGHT }, { table: 'bfah', from: LENGTH_TO_HEIGHT, to: END_0_5 }, { table: 'bfa5', from: END_0_5, to: 228 }],
     weightBased: true, maxAgeMonths: 228, derived: true,
   },
   head: {
     key: 'head', label: 'Обиколка на главата за възраст', short: 'Глава', unit: 'см', decimals: 1,
-    sets: [{ table: 'hcfa', from: 0, to: 60 }],
+    sets: [{ table: 'hcfa', from: 0, to: END_0_5 }],
     weightBased: false, maxAgeMonths: 60,
     hint: 'Стандартът на СЗО за обиколка на главата е до 5-годишна възраст.',
   },
 });
 
-/** Връща таблицата (масив [месец, L, M, S]) за показател, пол и възраст. */
-function tableFor(indicatorKey, sex, ageMonths) {
-  const ind = INDICATORS[indicatorKey];
-  if (!ind) return null;
-  const s = sex === 'f' ? 'f' : 'm';
-  for (const set of ind.sets) {
-    if (ageMonths >= set.from - 0.5 && ageMonths <= set.to + 0.001) {
-      const rows = WHO_LMS[set.table] && WHO_LMS[set.table][s];
-      if (rows) return rows;
-    }
-  }
-  return null;
+/** Таблиците, при които стойността зависи от теглото — за тях важи корекцията на СЗО извън ±3 SD. */
+export const WEIGHT_BASED_TABLES = new Set(['wfa', 'wfa5', 'bfal', 'bfah', 'bfa5', 'wfl', 'wfh']);
+
+/** Възрастта в месеци → стойността по оста x на таблицата (дни или месеци). */
+export function tableX(tableKey, ageMonths) {
+  const t = WHO_TABLES[tableKey];
+  return t && t.x === 'day' ? ageMonths * DAYS_PER_MONTH : ageMonths;
 }
 
-/** L, M, S на точна възраст — линейна интерполация между съседните месеци. */
-export function lmsAt(indicatorKey, sex, ageMonths) {
-  const rows = tableFor(indicatorKey, sex, ageMonths);
-  if (!rows || !rows.length) return null;
-  const first = rows[0], last = rows[rows.length - 1];
-  if (ageMonths <= first[0]) return { L: first[1], M: first[2], S: first[3] };
-  if (ageMonths >= last[0]) return { L: last[1], M: last[2], S: last[3] };
+/** Обхватът на таблица по нейната ос x: [първи ред, последен ред]. */
+export function tableDomain(tableKey, sex) {
+  const rows = WHO_TABLES[tableKey]?.[sex === 'f' ? 'f' : 'm'];
+  return rows && rows.length ? [rows[0][0], rows[rows.length - 1][0]] : null;
+}
 
+/**
+ * L, M, S от таблица на СЗО при стойност x по нейната ос (ден, месец или см) — линейна
+ * интерполация между съседните редове; извън таблицата се взима крайният ред.
+ */
+export function lmsFromTable(tableKey, sex, x) {
+  const rows = WHO_TABLES[tableKey]?.[sex === 'f' ? 'f' : 'm'];
+  if (!rows || !rows.length || !Number.isFinite(x)) return null;
+  const first = rows[0], last = rows[rows.length - 1];
+  if (x <= first[0]) return { L: first[1], M: first[2], S: first[3] };
+  if (x >= last[0]) return { L: last[1], M: last[2], S: last[3] };
   let lo = 0, hi = rows.length - 1;
   while (hi - lo > 1) {
     const mid = (lo + hi) >> 1;
-    if (rows[mid][0] <= ageMonths) lo = mid; else hi = mid;
+    if (rows[mid][0] <= x) lo = mid; else hi = mid;
   }
   const a = rows[lo], b = rows[hi];
-  const span = b[0] - a[0];
-  const t = span === 0 ? 0 : (ageMonths - a[0]) / span;
+  const t = (x - a[0]) / (b[0] - a[0]);
   return {
     L: a[1] + (b[1] - a[1]) * t,
     M: a[2] + (b[2] - a[2]) * t,
     S: a[3] + (b[3] - a[3]) * t,
   };
+}
+
+/**
+ * Коя таблица важи за показател на дадена възраст (в месеци); null — извън стандарта.
+ * Интервалите са [от, до), а последният включва и горната граница: на навършени 24 месеца
+ * вече се мери ръст (изправено), както в таблиците на СЗО.
+ */
+export function tableKeyFor(indicatorKey, ageMonths) {
+  const ind = INDICATORS[indicatorKey];
+  if (!ind || !Number.isFinite(ageMonths) || ageMonths < 0) return null;
+  const sets = ind.sets;
+  for (let i = 0; i < sets.length; i++) {
+    const set = sets[i];
+    const last = i === sets.length - 1;
+    if (ageMonths >= set.from - 1e-9 && (ageMonths < set.to - 1e-9 || (last && ageMonths <= set.to + 0.001))) return set.table;
+  }
+  return null;
+}
+
+/** L, M, S на точна възраст в месеци. */
+export function lmsAt(indicatorKey, sex, ageMonths) {
+  const key = tableKeyFor(indicatorKey, ageMonths);
+  return key ? lmsFromTable(key, sex, tableX(key, ageMonths)) : null;
 }
 
 /** Стойността на измерването при даден z-скор. */
@@ -121,18 +151,17 @@ export function valueAtZ(lms, z) {
   return M * Math.pow(1 + L * S * z, 1 / L);
 }
 
-/** z-скор на измерена стойност. Връща null при липса на стандарт за възрастта. */
-export function zScore(indicatorKey, sex, ageMonths, value) {
-  const lms = lmsAt(indicatorKey, sex, ageMonths);
+/**
+ * z-скор при дадени L, M, S. При показателите, базирани на тегло, СЗО прилага корекция извън
+ * ±3 SD, защото разпределението там е силно скосено.
+ */
+export function zFromLms(lms, value, weightBased = false) {
   if (!lms || !(value > 0)) return null;
   const { L, M, S } = lms;
-
   let z = Math.abs(L) < 1e-7
     ? Math.log(value / M) / S
     : (Math.pow(value / M, L) - 1) / (L * S);
-
-  // Корекция на СЗО за екстремни стойности при индикаторите, базирани на тегло.
-  if (INDICATORS[indicatorKey].weightBased) {
+  if (weightBased) {
     if (z > 3) {
       const sd3 = valueAtZ(lms, 3), sd2 = valueAtZ(lms, 2);
       z = 3 + (value - sd3) / (sd3 - sd2);
@@ -142,6 +171,13 @@ export function zScore(indicatorKey, sex, ageMonths, value) {
     }
   }
   return z;
+}
+
+/** z-скор на измерена стойност. Връща null при липса на стандарт за възрастта. */
+export function zScore(indicatorKey, sex, ageMonths, value) {
+  const lms = lmsAt(indicatorKey, sex, ageMonths);
+  if (!lms || !(value > 0)) return null;
+  return zFromLms(lms, value, INDICATORS[indicatorKey].weightBased);
 }
 
 /** Функция на стандартното нормално разпределение — приближение на Abramowitz–Stegun. */
